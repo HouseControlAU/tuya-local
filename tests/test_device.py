@@ -681,6 +681,141 @@ async def test_async_receive(subject, mock_api, mocker):
     mock_api().set_socketPersistent.assert_called_once_with(False)
 
 
+def test_failure_backoff_delay_is_unchanged_when_not_failing(subject):
+    """Without repeated failures the wait between cycles stays at 5s."""
+    subject._protocol_configured = 3.4
+    for failures in range(subject._FAILURE_BACKOFF_THRESHOLD):
+        subject._api_working_protocol_failures = failures
+        assert not subject._in_failure_backoff
+        assert subject._failure_backoff_delay() == 5
+
+
+def test_failure_backoff_delay_grows_then_caps(subject):
+    """Repeated failures wait exponentially longer, up to a maximum."""
+    subject._protocol_configured = 3.4
+    delays = []
+    for failures in range(3, 12):
+        subject._api_working_protocol_failures = failures
+        delays.append(subject._failure_backoff_delay())
+    assert delays == [10, 20, 40, 80, 160, 320, 600, 600, 600]
+    # no overflow however long the device stays away
+    subject._api_working_protocol_failures = 100000
+    assert subject._failure_backoff_delay() == 600
+
+
+def test_failure_backoff_delay_is_capped_lower_in_auto_mode(subject):
+    """Auto mode may need to find a new protocol version, so waits less."""
+    subject._protocol_configured = "auto"
+    subject._api_working_protocol_failures = 100
+    assert subject._failure_backoff_delay() == subject._FAILURE_BACKOFF_MAX_AUTO
+
+
+@pytest.mark.asyncio
+async def test_refresh_makes_three_attempts_below_backoff_threshold(subject, mock_api):
+    subject._protocol_configured = 3.4
+    subject._api_working_protocol_failures = subject._FAILURE_BACKOFF_THRESHOLD - 1
+    mock_api().status.return_value = {"Error": "Check", "Err": "914", "Payload": None}
+
+    await subject.async_refresh()
+
+    assert mock_api().status.call_count == 3
+
+
+@pytest.mark.asyncio
+async def test_refresh_makes_one_attempt_in_failure_backoff(subject, mock_api):
+    """Each attempt is a session negotiation, so only make one when failing."""
+    subject._protocol_configured = 3.4
+    subject._api_working_protocol_failures = subject._FAILURE_BACKOFF_THRESHOLD
+    mock_api().status.return_value = {"Error": "Check", "Err": "914", "Payload": None}
+
+    await subject.async_refresh()
+
+    assert mock_api().status.call_count == 1
+    # and the failure is still counted, so the backoff keeps growing
+    assert subject._api_working_protocol_failures == (
+        subject._FAILURE_BACKOFF_THRESHOLD + 1
+    )
+
+
+@pytest.mark.asyncio
+async def test_refresh_success_ends_failure_backoff(subject, mock_api):
+    subject._protocol_configured = 3.4
+    subject._api_working_protocol_failures = 7
+    mock_api().status.return_value = {"dps": {"1": True}}
+
+    await subject.async_refresh()
+
+    assert subject._api_working_protocol_failures == 0
+    assert not subject._in_failure_backoff
+    assert subject._failure_backoff_delay() == 5
+
+
+@pytest.mark.asyncio
+async def test_async_receive_backs_off_between_failed_cycles(subject, mock_api, mocker):
+    """A device refusing sessions (914) is not retried every 5 seconds."""
+    subject._protocol_configured = 3.4
+    subject._running = True
+    subject._cached_state = {"updated_at": 0}
+    refused = {"Error": "Check device key or version", "Err": "914", "Payload": None}
+    # three cycles of three attempts, then single attempts, then recovery
+    mock_api().status.side_effect = [refused] * 11 + [{"dps": {"1": "OK"}}]
+    waits = []
+
+    async def record_wait(delay):
+        waits.append(delay)
+
+    mocker.patch.object(subject, "_interruptible_sleep", side_effect=record_wait)
+
+    loop = subject.async_receive()
+    result = await loop.__anext__()
+
+    assert mock_api().status.call_count == 12
+    assert waits == [5, 5, 10, 20, 40]
+    assert result == {"1": "OK", "full_poll": True}
+    assert subject._api_working_protocol_failures == 0
+    subject._running = False
+    await loop.aclose()
+
+
+@pytest.mark.asyncio
+async def test_interruptible_sleep_waits_for_the_full_time(subject, mocker):
+    clock = {"now": 1000.0}
+    sleeps = []
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+        clock["now"] += seconds
+
+    mocker.patch("custom_components.tuya_local.device.time", lambda: clock["now"])
+    mocker.patch("custom_components.tuya_local.device.asyncio.sleep", fake_sleep)
+    subject._running = True
+
+    await subject._interruptible_sleep(12)
+
+    assert sum(sleeps) == 12
+    assert max(sleeps) <= 5
+
+
+@pytest.mark.asyncio
+async def test_interruptible_sleep_stops_promptly_when_not_running(subject, mocker):
+    """A long backoff must not delay shutdown or reload."""
+    clock = {"now": 1000.0}
+    sleeps = []
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+        clock["now"] += seconds
+        subject._running = False  # stop requested while waiting
+
+    mocker.patch("custom_components.tuya_local.device.time", lambda: clock["now"])
+    mocker.patch("custom_components.tuya_local.device.asyncio.sleep", fake_sleep)
+    subject._running = True
+
+    await subject._interruptible_sleep(600)
+
+    assert sum(sleeps) <= 5
+
+
 def test_should_poll(subject):
     subject._cached_state = {"1": "sample", "updated_at": time()}
     subject._poll_only = False
