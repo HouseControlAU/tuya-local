@@ -169,6 +169,18 @@ class TuyaLocalDevice(object):
         self._SINGLE_PROTO_CONNECTION_ATTEMPTS = 3
         # The number of failures from a working protocol before retrying other protocols.
         self._AUTO_FAILURE_RESET_COUNT = 10
+        # Some protocol 3.4 devices stop accepting new sessions after a while
+        # and only recover after a power cycle (reported as error 914, often
+        # followed by 901/905). Hammering them with new session negotiations
+        # appears to keep them locked out, so after this many consecutive
+        # failed cycles, make a single attempt per cycle and wait
+        # exponentially longer between cycles, up to the maximum.
+        self._FAILURE_BACKOFF_THRESHOLD = 3
+        self._FAILURE_BACKOFF_BASE = 10
+        self._FAILURE_BACKOFF_MAX = 600
+        # In auto mode, a change of protocol version is also a possible cause,
+        # so cap the wait lower to find the right one sooner.
+        self._FAILURE_BACKOFF_MAX_AUTO = 60
 
     @property
     def name(self):
@@ -466,8 +478,10 @@ class TuyaLocalDevice(object):
 
             if not self.has_returned_state or wifi_api.socket is None:
                 force_backoff = True
-            if self._running:
-                await asyncio.sleep(5 if force_backoff else 0.1)
+            if force_backoff:
+                await self._interruptible_sleep(self._failure_backoff_delay())
+            else:
+                await self._interruptible_sleep(0.1)
 
         # Close the persistent connection when exiting the loop
         self._api.set_socketPersistent(False)
@@ -670,6 +684,39 @@ class TuyaLocalDevice(object):
             pending_updates[key]["updated_at"] = now
             pending_updates[key]["sent"] = True
 
+    @property
+    def _in_failure_backoff(self):
+        """True when repeated failures mean we should stop knocking so often."""
+        return self._api_working_protocol_failures >= self._FAILURE_BACKOFF_THRESHOLD
+
+    def _failure_backoff_delay(self):
+        """Seconds to wait before the next attempt after a failed cycle."""
+        if not self._in_failure_backoff:
+            return 5
+        over = self._api_working_protocol_failures - self._FAILURE_BACKOFF_THRESHOLD
+        limit = (
+            self._FAILURE_BACKOFF_MAX_AUTO
+            if self._protocol_configured == "auto"
+            else self._FAILURE_BACKOFF_MAX
+        )
+        delay = min(self._FAILURE_BACKOFF_BASE * (2 ** min(over, 16)), limit)
+        _LOGGER.debug(
+            "%s has failed %d times in a row, waiting %ds before retrying",
+            self.name,
+            self._api_working_protocol_failures,
+            delay,
+        )
+        return delay
+
+    async def _interruptible_sleep(self, delay):
+        """Sleep for delay seconds, but wake up promptly when stopping."""
+        end = time() + delay
+        while self._running:
+            remaining = end - time()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(remaining, 5))
+
     async def _retry_on_failed_connection(self, func, error_message):
         if self._api_protocol_version_index is None:
             await self._rotate_api_protocol_version()
@@ -686,6 +733,11 @@ class TuyaLocalDevice(object):
                 else self._SINGLE_PROTO_CONNECTION_ATTEMPTS
             )
         )
+
+        if not auto and self._in_failure_backoff:
+            # Each attempt is a new session negotiation, which is what some
+            # devices are choking on, so don't make three of them.
+            connections = 1
 
         last_err_code = None
         last_err_msg = None
